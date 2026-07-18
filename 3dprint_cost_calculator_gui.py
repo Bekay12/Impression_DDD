@@ -10,6 +10,7 @@ Taux de référence :
   1 USD ≈ 600 XAF      (taux indicatif, modifiable)
 """
 
+import copy
 import importlib.util
 import math
 import os
@@ -192,7 +193,7 @@ class App(tk.Tk):
         s1 = Section(f, "Profil de l'imprimante")
         s1.pack(fill="x", padx=8, pady=4)
         self.e_printer_name  = LabelEntry(s1.body, "Nom / modèle", "Elegoo Centauri Carbon 2 Combo", width=30)
-        self.e_printer_price = LabelEntry(s1.body, "Prix d'achat", 400.0, "€/$")
+        self.e_printer_price = LabelEntry(s1.body, "Prix d'achat", 500.0, "€/$")
         self.e_printer_life  = LabelEntry(s1.body, "Durée de vie estimée", 2000.0, "heures")
         self.e_printer_watts = LabelEntry(s1.body, "Consommation moyenne", 200.0, "W")
         for w in (self.e_printer_name, self.e_printer_price,
@@ -250,7 +251,7 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
     def _update_elec_hint(self):
         try:
-            rate = float(self.e_rate.var.get())
+            rate = float(self.e_rate.var.get().replace(",", "."))
             elec = float(self.e_elec.var.get().replace(",", "."))
             xaf = elec * rate
             self._lbl_elec_xaf.config(text=f"→ {xaf:.2f} XAF/kWh")
@@ -469,7 +470,7 @@ class App(tk.Tk):
         try:
             printer = PrinterProfile(
                 name=self.e_printer_name.get_str() or "Elegoo Centauri Carbon 2 Combo",
-                purchase_price=self.e_printer_price.get_float(400.0),
+                purchase_price=self.e_printer_price.get_float(500.0),
                 expected_lifespan_hours=self.e_printer_life.get_float(2000.0),
                 power_consumption_watts=self.e_printer_watts.get_float(200.0),
             )
@@ -509,8 +510,13 @@ class App(tk.Tk):
             except Exception as exc:
                 messagebox.showerror("Erreur de lecture", str(exc))
                 return
+            self._cached_stats = stats
 
         # Overrides manuels + mise à jour des badges
+        # On travaille sur une copie : `stats` (cache) doit rester le résultat brut
+        # du parsing, sinon un override manuel serait pris pour une détection au
+        # prochain calcul et les badges ✅/🟡 afficheraient une fausse origine.
+        calc_stats = copy.copy(stats)
         warnings = []
         t_str = self.e_manual_time.get_str()
         g_str = self.e_manual_g.get_str()
@@ -520,38 +526,38 @@ class App(tk.Tk):
         time_from_file = stats.print_time_seconds is not None
         if t_str:
             try:
-                stats.print_time_seconds = float(t_str.replace(",", ".")) * 60
+                calc_stats.print_time_seconds = float(t_str.replace(",", ".")) * 60
             except ValueError:
                 pass
-        if stats.print_time_seconds is None:
+        if calc_stats.print_time_seconds is None:
             warnings.append("⚠ Temps d'impression non détecté → coût énergie et usure = 0")
 
         fil_from_file = filament_weight_grams(stats, inputs) > 0.0
         if g_str:
             try:
-                stats.filament_used_g = float(g_str.replace(",", "."))
+                calc_stats.filament_used_g = float(g_str.replace(",", "."))
             except ValueError:
                 pass
-        if filament_weight_grams(stats, inputs) == 0.0:
+        if filament_weight_grams(calc_stats, inputs) == 0.0:
             warnings.append("⚠ Consommation de filament non détectée → coût filament = 0")
 
         # Badges : ✅ vert = détecté dans le fichier, 🟡 jaune = override manuel, ❌ rouge = absent
         if time_from_file:
             self._badge_time.config(text="✅ Temps", fg=C_SUCCESS)
-        elif stats.print_time_seconds is not None:
+        elif calc_stats.print_time_seconds is not None:
             self._badge_time.config(text="🟡 Temps (manuel)", fg="#F0C040")
         else:
             self._badge_time.config(text="❌ Temps manquant", fg=C_ERROR)
 
         if fil_from_file:
             self._badge_fil.config(text="✅ Filament", fg=C_SUCCESS)
-        elif filament_weight_grams(stats, inputs) > 0.0:
+        elif filament_weight_grams(calc_stats, inputs) > 0.0:
             self._badge_fil.config(text="🟡 Filament (manuel)", fg="#F0C040")
         else:
             self._badge_fil.config(text="❌ Filament manquant", fg=C_ERROR)
 
         # Calculer
-        result = calculate_cost(stats, inputs)
+        result = calculate_cost(calc_stats, inputs)
 
         # Devise de base
         cur = self._base_currency.get()
@@ -603,8 +609,8 @@ class App(tk.Tk):
 
         # Info
         info_parts = []
-        if stats.print_time_seconds:
-            info_parts.append(f"Durée : {format_time(stats.print_time_seconds)}")
+        if calc_stats.print_time_seconds:
+            info_parts.append(f"Durée : {format_time(calc_stats.print_time_seconds)}")
         if result.filament_weight_g > 0:
             info_parts.append(f"Filament : {result.filament_weight_g:.2f} g")
         info_parts.append(f"Slicer détecté : {stats.slicer_hint}")

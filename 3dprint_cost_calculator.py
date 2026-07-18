@@ -133,53 +133,92 @@ def _parse_bambu_time(match) -> float:
 
 def parse_gcode(gcode_text: str, source: str = "") -> PrintStats:
     stats = PrintStats(source_file=source)
+    m = re.search(
+    r'estimated printing time normal mode\s+((?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?)',
+    gcode_text,
+    re.IGNORECASE
+    )
+    if m:
+        days = float(m.group(2) or 0)
+        hours = float(m.group(3) or 0)
+        minutes = float(m.group(4) or 0)
+        seconds = float(m.group(5) or 0)
+        stats.print_time_seconds = days * 86400 + hours * 3600 + minutes * 60 + seconds
+        stats.slicer_hint = "ElegooSlicer"
 
     # --- Print time ---
-    for pattern, slicer in _GCODE_TIME_PATTERNS:
-        m = re.search(pattern, gcode_text, re.IGNORECASE)
-        if not m:
-            continue
-        try:
-            if slicer == "prusaslicer":
-                stats.print_time_seconds = _parse_prusaslicer_time(m)
-            elif slicer == "cura":
-                stats.print_time_seconds = float(m.group(1))
-            elif slicer == "bambu":
-                stats.print_time_seconds = _parse_bambu_time(m)
-            elif slicer == "generic_s":
-                stats.print_time_seconds = float(m.group(1))
-            elif slicer == "kisslicer":
-                stats.print_time_seconds = float(m.group(1)) * 60
-            stats.slicer_hint = slicer
-        except (IndexError, ValueError):
-            continue
-        if stats.print_time_seconds is not None:
-            break
+    # Guard: don't let the generic loop clobber a slicer-specific match found above.
+    if stats.print_time_seconds is None:
+        for pattern, slicer in _GCODE_TIME_PATTERNS:
+            m = re.search(pattern, gcode_text, re.IGNORECASE)
+            if not m:
+                continue
+            try:
+                if slicer == "prusaslicer":
+                    stats.print_time_seconds = _parse_prusaslicer_time(m)
+                elif slicer == "cura":
+                    stats.print_time_seconds = float(m.group(1))
+                elif slicer == "bambu":
+                    stats.print_time_seconds = _parse_bambu_time(m)
+                elif slicer == "generic_s":
+                    stats.print_time_seconds = float(m.group(1))
+                elif slicer == "kisslicer":
+                    stats.print_time_seconds = float(m.group(1)) * 60
+                stats.slicer_hint = slicer
+            except (IndexError, ValueError):
+                continue
+            if stats.print_time_seconds is not None:
+                break
 
     # --- Filament ---
-    for pattern, unit in _GCODE_FILAMENT_PATTERNS:
-        m = re.search(pattern, gcode_text, re.IGNORECASE)
-        if not m:
-            continue
-        try:
-            val = float(m.group(1))
-        except ValueError:
-            continue
-        if unit == "g":
-            stats.filament_used_g = val
-        elif unit == "mm":
-            stats.filament_used_mm = val
-        elif unit == "m":
-            stats.filament_used_mm = val * 1000
-        elif unit == "cm3":
-            stats.filament_used_cm3 = val
-        # keep going to prefer grams if available
-        if stats.filament_used_g is not None:
-            break
+    # 1) Priorité au total explicite si présent
+    m = re.search(r';\s*total filament used \[g\]\s*=\s*([0-9]+(?:[.,][0-9]+)?)',
+                  gcode_text, re.IGNORECASE)
+    if m:
+        stats.filament_used_g = float(m.group(1).replace(',', '.'))
+    else:
+        # 2) Sinon, récupérer les valeurs multi-extrudeur "207.67, 251.82"
+        m = re.search(r';\s*filament used \[g\]\s*=\s*([0-9.,\s]+)',
+                      gcode_text, re.IGNORECASE)
+        if m:
+            vals = re.findall(r'[0-9]+(?:[.,][0-9]+)?', m.group(1))
+            if vals:
+                stats.filament_used_g = sum(float(v.replace(',', '.')) for v in vals)
+        else:
+            m = re.search(r';\s*filament used \[mm\]\s*=\s*([0-9.,\s]+)',
+                          gcode_text, re.IGNORECASE)
+            if m:
+                vals = re.findall(r'[0-9]+(?:[.,][0-9]+)?', m.group(1))
+                if vals:
+                    stats.filament_used_mm = sum(float(v.replace(',', '.')) for v in vals)
+            else:
+                m = re.search(r';\s*filament used \[cm3\]\s*=\s*([0-9.,\s]+)',
+                              gcode_text, re.IGNORECASE)
+                if m:
+                    vals = re.findall(r'[0-9]+(?:[.,][0-9]+)?', m.group(1))
+                    if vals:
+                        stats.filament_used_cm3 = sum(float(v.replace(',', '.')) for v in vals)
+                else:
+                    # 3) Formats Cura / Bambu ("Filament used: 5.03m" / "15.2g" / "= 5.03 m" / "= 15.2 g")
+                    for pattern, unit in _GCODE_FILAMENT_PATTERNS:
+                        fm = re.search(pattern, gcode_text, re.IGNORECASE)
+                        if not fm:
+                            continue
+                        try:
+                            value = float(fm.group(1))
+                        except (IndexError, ValueError):
+                            continue
+                        if unit == "g":
+                            stats.filament_used_g = value
+                        elif unit == "mm":
+                            stats.filament_used_mm = value
+                        elif unit == "cm3":
+                            stats.filament_used_cm3 = value
+                        elif unit == "m":
+                            stats.filament_used_mm = value * 1000
+                        break
 
     return stats
-
-
 # ---------------------------------------------------------------------------
 # 3MF parser
 # ---------------------------------------------------------------------------
