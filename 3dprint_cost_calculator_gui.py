@@ -37,10 +37,11 @@ if _CALC_FILE.exists():
     PrinterProfile = _calc.PrinterProfile
     CostInputs = _calc.CostInputs
     CostResult = _calc.CostResult
-    parse_gcode = _calc.parse_gcode
-    parse_3mf = _calc.parse_3mf
+    DesignPricing = _calc.DesignPricing
+    load_stats = _calc.load_stats
     calculate_cost = _calc.calculate_cost
     filament_weight_grams = _calc.filament_weight_grams
+    suggest_margin_percent = _calc.suggest_margin_percent
     format_time = _calc.format_time
 else:
     # Fallback : définitions minimales si le fichier source est absent
@@ -218,14 +219,30 @@ class App(tk.Tk):
         self._lbl_elec_xaf = tk.Label(s3.body, text="",
                  bg=C_SURFACE, fg=C_ACCENT2, font=("Segoe UI", 8, "italic"), anchor="w")
         self._lbl_elec_xaf.pack(fill="x", padx=(200, 0))
+
+        tk.Frame(s3.body, bg=C_BORDER, height=1).pack(fill="x", pady=6)
+        tk.Label(s3.body, text="Conception (temps suggéré selon la complexité détectée)",
+                 bg=C_SURFACE, fg=C_MUTED, font=("Segoe UI", 8, "italic"),
+                 anchor="w").pack(fill="x")
+        self.e_design_rate    = LabelEntry(s3.body, "Taux horaire de conception", 15.0, "€/$/h")
+        self.e_design_minutes = LabelEntry(s3.body, "Temps de conception", "", "min")
+        for w in (self.e_design_rate, self.e_design_minutes):
+            w.pack(fill="x", pady=2)
+
+        tk.Frame(s3.body, bg=C_BORDER, height=1).pack(fill="x", pady=6)
         self.e_markup = LabelEntry(s3.body, "Marge / frais généraux", 0.0, "%")
+        self.e_markup.pack(fill="x", pady=2)
+        self._lbl_margin_hint = tk.Label(s3.body, text="",
+                 bg=C_SURFACE, fg=C_ACCENT2, font=("Segoe UI", 8, "italic"), anchor="w")
+        self._lbl_margin_hint.pack(fill="x")
+
         tk.Frame(s3.body, bg=C_BORDER, height=1).pack(fill="x", pady=6)
         tk.Label(s3.body, text="Frais supplémentaires (montants fixes)",
                  bg=C_SURFACE, fg=C_MUTED, font=("Segoe UI", 8, "italic"),
                  anchor="w").pack(fill="x")
-        self.e_design_fee      = LabelEntry(s3.body, "Frais de conception / design", 0.0, "€/$")
+        self.e_design_fee      = LabelEntry(s3.body, "Frais de conception / design (autre)", 0.0, "€/$")
         self.e_postprocess_fee = LabelEntry(s3.body, "Frais de post-traitement", 0.0, "€/$")
-        for w in (self.e_markup, self.e_design_fee, self.e_postprocess_fee):
+        for w in (self.e_design_fee, self.e_postprocess_fee):
             w.pack(fill="x", pady=2)
 
         # ---- Devise ----
@@ -292,7 +309,10 @@ class App(tk.Tk):
         self._badge_time.pack(side="left", padx=(8, 4))
         self._badge_fil = tk.Label(status_frm, text="⬜ Filament",
                  bg=C_SURFACE, fg=C_MUTED, font=("Segoe UI", 9, "bold"), padx=6)
-        self._badge_fil.pack(side="left")
+        self._badge_fil.pack(side="left", padx=(0, 4))
+        self._badge_complexity = tk.Label(status_frm, text="⬜ Complexité",
+                 bg=C_SURFACE, fg=C_MUTED, font=("Segoe UI", 9, "bold"), padx=6)
+        self._badge_complexity.pack(side="left")
 
         # Override manuels si données absentes du fichier
         sub = tk.Frame(frm, bg=C_SURFACE)
@@ -372,6 +392,15 @@ class App(tk.Tk):
                               width=180 if col == "Poste" else 150)
         self._tree.pack(fill="x", pady=(4, 0))
 
+        # Prix de production (sous-total filament + énergie + usure, hors conception & marge)
+        prod_frm = tk.Frame(body, bg=C_SURFACE)
+        prod_frm.pack(fill="x", pady=(6, 0))
+        tk.Label(prod_frm, text="Prix de production (hors conception & marge)",
+                 bg=C_SURFACE, fg=C_MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self._lbl_production = tk.Label(prod_frm, text="—",
+            bg=C_SURFACE, fg=C_MUTED, font=("Segoe UI", 9, "bold"))
+        self._lbl_production.pack(side="right", padx=(0, 16))
+
         # Total mis en avant
         tot_frm = tk.Frame(body, bg=C_SURFACE, pady=6)
         tot_frm.pack(fill="x")
@@ -410,15 +439,7 @@ class App(tk.Tk):
         """Parse le fichier dès la sélection et pré-remplit les champs."""
         self._cached_stats = None
         try:
-            ext = Path(file_path).suffix.lower()
-            if ext in (".gcode", ".gco", ".bgcode"):
-                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                    text = f.read()
-                stats = parse_gcode(text, source=file_path)
-            elif ext == ".3mf":
-                stats = parse_3mf(file_path)
-            else:
-                return
+            stats = load_stats(file_path)
         except Exception:
             return
 
@@ -456,6 +477,45 @@ class App(tk.Tk):
         else:
             self._badge_fil.config(text="❌ Filament manquant", fg=C_ERROR)
 
+        # Complexité détectée (couches, changements de couleur, supports)
+        level_display = {
+            "simple":  ("🟢 Simple",   C_SUCCESS),
+            "medium":  ("🟡 Moyenne",  "#F0C040"),
+            "complex": ("🔴 Complexe", C_ERROR),
+        }
+        label_txt, label_color = level_display.get(stats.complexity_level, ("⬜ Complexité", C_MUTED))
+        self._badge_complexity.config(text=label_txt, fg=label_color)
+
+        # Temps de conception suggéré selon la complexité détectée (reste éditable)
+        design_rate = self.e_design_rate.get_float(15.0)
+        suggested_minutes = DesignPricing(hourly_rate=design_rate).minutes_for(stats.complexity_level)
+        self.e_design_minutes.var.set(f"{suggested_minutes:.0f}")
+
+        # Marge suggérée (palier de coût + bonus de complexité), à partir d'une estimation rapide
+        try:
+            printer_tmp = PrinterProfile(
+                purchase_price=self.e_printer_price.get_float(500.0),
+                expected_lifespan_hours=self.e_printer_life.get_float(2000.0),
+                power_consumption_watts=self.e_printer_watts.get_float(200.0),
+            )
+            inputs_est = CostInputs(
+                filament_price_per_kg=self.e_fil_price.get_float(20.0),
+                filament_diameter_mm=self.e_fil_diam.get_float(1.75),
+                filament_density_g_cm3=self.e_fil_density.get_float(1.24),
+                electricity_price_per_kwh=self.e_elec.get_float(0.30),
+                printer=printer_tmp,
+                design=DesignPricing(hourly_rate=design_rate),
+                design_minutes_override=suggested_minutes,
+            )
+            base_cost = calculate_cost(stats, inputs_est).total_cost  # markup_percent=0.0 par défaut
+            suggested_margin = suggest_margin_percent(base_cost, stats.complexity_level)
+            self.e_markup.var.set(f"{suggested_margin:.0f}")
+            self._lbl_margin_hint.config(
+                text=f"ℹ Suggestion : {suggested_margin:.0f}% "
+                     f"(coût de base ≈ {base_cost:.2f}, complexité {stats.complexity_level}) — modifiable")
+        except Exception:
+            self._lbl_margin_hint.config(text="")
+
     # ------------------------------------------------------------------
     def _calculate(self):
         file_path = self._file_var.get()
@@ -474,6 +534,7 @@ class App(tk.Tk):
                 expected_lifespan_hours=self.e_printer_life.get_float(2000.0),
                 power_consumption_watts=self.e_printer_watts.get_float(200.0),
             )
+            design_minutes = self.e_design_minutes.get_float(0.0)
             inputs = CostInputs(
                 filament_price_per_kg=self.e_fil_price.get_float(20.0),
                 filament_diameter_mm=self.e_fil_diam.get_float(1.75),
@@ -481,6 +542,8 @@ class App(tk.Tk):
                 electricity_price_per_kwh=self.e_elec.get_float(0.30),
                 markup_percent=self.e_markup.get_float(0.0),
                 printer=printer,
+                design=DesignPricing(hourly_rate=self.e_design_rate.get_float(15.0)),
+                design_minutes_override=design_minutes,
             )
             rate = self.e_rate.get_float(EUR_TO_XAF_FIXED)
             design_fee      = self.e_design_fee.get_float(0.0)
@@ -496,17 +559,10 @@ class App(tk.Tk):
         stats = getattr(self, "_cached_stats", None)
         if stats is None or stats.source_file != file_path:
             try:
-                ext = Path(file_path).suffix.lower()
-                if ext in (".gcode", ".gco", ".bgcode"):
-                    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                        text = f.read()
-                    stats = parse_gcode(text, source=file_path)
-                elif ext == ".3mf":
-                    stats = parse_3mf(file_path)
-                else:
-                    messagebox.showerror("Erreur",
-                        f"Extension '{ext}' non supportée.\nFormats acceptés : .gcode, .gco, .bgcode, .3mf")
-                    return
+                stats = load_stats(file_path)
+            except ValueError as exc:
+                messagebox.showerror("Erreur", str(exc))
+                return
             except Exception as exc:
                 messagebox.showerror("Erreur de lecture", str(exc))
                 return
@@ -581,13 +637,18 @@ class App(tk.Tk):
             ("Usure imprimante",
              fmt_dev(result.printer_wear_cost), fmt_xaf(result.printer_wear_cost)),
         ]
+        if result.design_cost > 0:
+            rows.append((
+                f"Conception ({result.design_minutes:.0f} min)",
+                fmt_dev(result.design_cost), fmt_xaf(result.design_cost),
+            ))
         if result.markup_cost > 0:
             rows.append((
                 f"Marge ({inputs.markup_percent:.0f}%)",
                 fmt_dev(result.markup_cost), fmt_xaf(result.markup_cost),
             ))
         if design_fee > 0:
-            rows.append(("Frais de conception",
+            rows.append(("Frais de conception (autre)",
                          fmt_dev(design_fee), fmt_xaf(design_fee)))
         if postprocess_fee > 0:
             rows.append(("Post-traitement",
@@ -598,6 +659,10 @@ class App(tk.Tk):
 
         self._tree.tag_configure("odd",  background="#1A1A2E")
         self._tree.tag_configure("even", background=C_ENTRY_BG)
+
+        # Prix de production (avant conception & marge)
+        self._lbl_production.config(
+            text=f"{fmt_dev(result.production_cost)}  /  {fmt_xaf(result.production_cost)}")
 
         # Total (frais fixes inclus)
         grand_total = result.total_cost + design_fee + postprocess_fee

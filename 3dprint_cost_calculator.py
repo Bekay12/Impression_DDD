@@ -34,6 +34,13 @@ class PrintStats:
     source_file: str = ""
     slicer_hint: str = "unknown"
 
+    # Complexity signals (best-effort, extracted from slicer comments)
+    layer_count: Optional[int] = None
+    color_changes: int = 0
+    has_supports: bool = False
+    complexity_score: float = 0.0     # 0-100 heuristic score
+    complexity_level: str = "simple"  # "simple" | "medium" | "complex"
+
     @property
     def print_time_hours(self) -> Optional[float]:
         if self.print_time_seconds is not None:
@@ -58,14 +65,32 @@ class PrinterProfile:
 
 
 @dataclass
+class DesignPricing:
+    """Design/conception time allocated per detected complexity level, and its hourly rate."""
+    hourly_rate: float = 15.0       # €/$ per hour of design work
+    minutes_simple: float = 10.0    # minutes allocated for a "simple" print
+    minutes_medium: float = 30.0    # minutes allocated for a "medium" print
+    minutes_complex: float = 75.0   # minutes allocated for a "complex" print
+
+    def minutes_for(self, level: str) -> float:
+        return {
+            "simple": self.minutes_simple,
+            "medium": self.minutes_medium,
+            "complex": self.minutes_complex,
+        }.get(level, self.minutes_simple)
+
+
+@dataclass
 class CostInputs:
     """All user-supplied pricing inputs."""
     filament_price_per_kg: float = 20.0       # €/$ per kg
     filament_density_g_cm3: float = 1.24      # g/cm³ (PLA default)
     filament_diameter_mm: float = 1.75        # mm
     electricity_price_per_kwh: float = 0.30   # €/$ per kWh
-    markup_percent: float = 0.0               # optional profit/overhead margin (%)
+    markup_percent: float = 0.0               # profit/overhead margin (%)
     printer: PrinterProfile = field(default_factory=PrinterProfile)
+    design: DesignPricing = field(default_factory=DesignPricing)
+    design_minutes_override: Optional[float] = None  # manual override, bypasses complexity detection
 
 
 @dataclass
@@ -73,6 +98,9 @@ class CostResult:
     filament_cost: float = 0.0
     energy_cost: float = 0.0
     printer_wear_cost: float = 0.0
+    production_cost: float = 0.0   # filament + energy + wear only (no design, no markup)
+    design_cost: float = 0.0
+    design_minutes: float = 0.0
     markup_cost: float = 0.0
     total_cost: float = 0.0
     filament_weight_g: float = 0.0
@@ -113,6 +141,69 @@ _GCODE_FILAMENT_PATTERNS = [
     (r";\s*filament used\s*=\s*([\d.]+)\s*m\b", "m"),
     (r";\s*filament used\s*=\s*([\d.]+)\s*g\b", "g"),
 ]
+
+
+# ---------------------------------------------------------------------------
+# Complexity heuristics
+# ---------------------------------------------------------------------------
+# These weights/thresholds are a starting-point heuristic, not a hard science —
+# tune them once you have real-world design-time data to compare against.
+_COMPLEXITY_WEIGHTS = {
+    "layer_max_points": 40.0,     # points awarded once layer_reference is reached
+    "layer_reference": 500,       # layer count considered "maximally tall/complex"
+    "color_change_points": 15.0,  # points per color/tool change (M600 or T changes)
+    "color_change_cap": 30.0,
+    "support_points": 20.0,       # flat bonus when supports are detected
+    "time_max_points": 10.0,      # points awarded once time_reference_hours is reached
+    "time_reference_hours": 10.0,
+}
+_COMPLEXITY_THRESHOLDS = {"medium": 25.0, "complex": 55.0}
+
+
+def _extract_layer_count(text: str) -> Optional[int]:
+    m = re.search(r';\s*total layer(?:s)?\s*count\s*=\s*(\d+)', text, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    counts = [
+        len(re.findall(r'^;\s*LAYER_CHANGE', text, re.IGNORECASE | re.MULTILINE)),  # PrusaSlicer/SuperSlicer
+        len(re.findall(r'^;LAYER:\d+', text, re.IGNORECASE | re.MULTILINE)),        # Cura
+        len(re.findall(r'^;\s*CHANGE_LAYER', text, re.IGNORECASE | re.MULTILINE)),  # Bambu/Orca
+    ]
+    best = max(counts)
+    return best if best > 0 else None
+
+
+def _extract_color_changes(text: str) -> int:
+    manual_changes = len(re.findall(r'^\s*M600\b', text, re.IGNORECASE | re.MULTILINE))
+    tool_indices = set(re.findall(r'^\s*T(\d+)\b', text, re.MULTILINE))
+    tool_changes = max(0, len(tool_indices) - 1)  # the first tool selection isn't a "change"
+    return manual_changes + tool_changes
+
+
+def _extract_has_supports(text: str) -> bool:
+    return bool(
+        re.search(r';\s*TYPE:\s*SUPPORT', text, re.IGNORECASE)
+        or re.search(r'support_material\s*=\s*1\b', text, re.IGNORECASE)
+        or re.search(r';\s*SUPPORT_(?:MATERIAL|INTERFACE)', text, re.IGNORECASE)
+    )
+
+
+def score_complexity(layer_count: Optional[int], color_changes: int,
+                      has_supports: bool, print_time_hours: Optional[float]) -> tuple:
+    """Return (score 0-100, level) from a handful of file-derived complexity signals."""
+    w = _COMPLEXITY_WEIGHTS
+    layer_pts = min((layer_count or 0) / w["layer_reference"] * w["layer_max_points"], w["layer_max_points"])
+    color_pts = min(color_changes * w["color_change_points"], w["color_change_cap"])
+    support_pts = w["support_points"] if has_supports else 0.0
+    time_pts = min((print_time_hours or 0) / w["time_reference_hours"] * w["time_max_points"], w["time_max_points"])
+    score = round(layer_pts + color_pts + support_pts + time_pts, 1)
+    if score >= _COMPLEXITY_THRESHOLDS["complex"]:
+        level = "complex"
+    elif score >= _COMPLEXITY_THRESHOLDS["medium"]:
+        level = "medium"
+    else:
+        level = "simple"
+    return score, level
 
 
 def _parse_prusaslicer_time(match) -> float:
@@ -218,6 +309,14 @@ def parse_gcode(gcode_text: str, source: str = "") -> PrintStats:
                             stats.filament_used_mm = value * 1000
                         break
 
+    # --- Complexity signals ---
+    stats.layer_count = _extract_layer_count(gcode_text)
+    stats.color_changes = _extract_color_changes(gcode_text)
+    stats.has_supports = _extract_has_supports(gcode_text)
+    stats.complexity_score, stats.complexity_level = score_complexity(
+        stats.layer_count, stats.color_changes, stats.has_supports, stats.print_time_hours
+    )
+
     return stats
 # ---------------------------------------------------------------------------
 # 3MF parser
@@ -267,6 +366,21 @@ def parse_3mf(path: str) -> PrintStats:
     return stats
 
 
+def load_stats(file_path: str) -> PrintStats:
+    """Parse a .gcode/.gco/.bgcode or .3mf file into PrintStats.
+
+    Raises ValueError for unsupported extensions.
+    """
+    ext = Path(file_path).suffix.lower()
+    if ext in (".gcode", ".gco", ".bgcode"):
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        return parse_gcode(text, source=file_path)
+    if ext == ".3mf":
+        return parse_3mf(file_path)
+    raise ValueError(f"Unsupported file extension '{ext}'. Supported: .gcode, .gco, .bgcode, .3mf")
+
+
 # ---------------------------------------------------------------------------
 # Weight / volume conversion
 # ---------------------------------------------------------------------------
@@ -311,14 +425,49 @@ def calculate_cost(stats: PrintStats, inputs: CostInputs) -> CostResult:
     # Printer depreciation
     result.printer_wear_cost = inputs.printer.depreciation_per_hour * hours
 
+    # "Production cost": filament + energy + wear only — the price the calculator
+    # used to output before design time and markup were added.
+    result.production_cost = result.filament_cost + result.energy_cost + result.printer_wear_cost
+
+    # Design / conception time, deduced from detected complexity unless overridden
+    minutes = inputs.design_minutes_override
+    if minutes is None:
+        minutes = inputs.design.minutes_for(stats.complexity_level)
+    result.design_minutes = minutes
+    result.design_cost = inputs.design.hourly_rate * (minutes / 60)
+
     # Sub-total before markup
-    subtotal = result.filament_cost + result.energy_cost + result.printer_wear_cost
+    subtotal = (result.filament_cost + result.energy_cost
+                + result.printer_wear_cost + result.design_cost)
 
     # Markup / overhead
     result.markup_cost = subtotal * (inputs.markup_percent / 100)
 
     result.total_cost = subtotal + result.markup_cost
     return result
+
+
+# ---------------------------------------------------------------------------
+# Intelligent margin suggestion
+# ---------------------------------------------------------------------------
+# Classic pricing heuristic: cheaper items carry a higher margin %, and more
+# complex/design-heavy prints justify a bonus on top of that. Purely a starting
+# suggestion — always meant to be reviewed/edited, never applied silently.
+_MARGIN_COST_TIERS = [
+    (5.0, 100.0),
+    (15.0, 70.0),
+    (40.0, 45.0),
+    (float("inf"), 25.0),
+]
+_MARGIN_COMPLEXITY_BONUS = {"simple": 0.0, "medium": 10.0, "complex": 20.0}
+_MARGIN_MIN, _MARGIN_MAX = 15.0, 150.0
+
+
+def suggest_margin_percent(base_cost: float, complexity_level: str) -> float:
+    """Suggest a markup % from the pre-margin cost and detected complexity level."""
+    tier_margin = next(margin for threshold, margin in _MARGIN_COST_TIERS if base_cost < threshold)
+    bonus = _MARGIN_COMPLEXITY_BONUS.get(complexity_level, 0.0)
+    return max(_MARGIN_MIN, min(_MARGIN_MAX, tier_margin + bonus))
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +506,9 @@ def print_report(stats: PrintStats, inputs: CostInputs, result: CostResult,
         print(f"    Filament used   : {result.filament_weight_g:.2f} g")
     else:
         print("    Filament used   : not found in file")
+    complexity_icon = {"simple": "🟢", "medium": "🟡", "complex": "🔴"}.get(stats.complexity_level, "⬜")
+    print(f"    Complexity      : {complexity_icon} {stats.complexity_level} "
+          f"(score {stats.complexity_score:.0f}/100)")
     print(sep)
     print("  COST BREAKDOWN")
     print(f"    Filament cost   : {currency}{result.filament_cost:>8.4f}  "
@@ -367,9 +519,14 @@ def print_report(stats: PrintStats, inputs: CostInputs, result: CostResult,
     print(f"    Printer wear    : {currency}{result.printer_wear_cost:>8.4f}  "
           f"({currency}{inputs.printer.purchase_price} / {inputs.printer.expected_lifespan_hours:.0f}h "
           f"× {result.print_time_hours:.3f}h)")
+    if result.design_cost > 0:
+        print(f"    Design/concept. : {currency}{result.design_cost:>8.4f}  "
+              f"({result.design_minutes:.0f} min × {currency}{inputs.design.hourly_rate}/h)")
     if result.markup_cost > 0:
         print(f"    Markup ({inputs.markup_percent:.0f}%)     : {currency}{result.markup_cost:>8.4f}")
     print(sep)
+    print(f"  Production cost : {currency}{result.production_cost:>8.4f}  (filament + energy + wear only, "
+          f"no design/markup)")
     print(f"  TOTAL COST      : {currency}{result.total_cost:>8.4f}")
     print(sep + "\n")
 
@@ -399,6 +556,25 @@ def interactive_mode(file_path: str) -> None:
     print("\n=== 3D Print Cost Calculator ===\n")
     print("Press Enter to accept default values shown in [brackets].\n")
 
+    # Parse the file first: complexity signals feed the design-time and
+    # margin suggestions asked further below.
+    try:
+        stats = load_stats(file_path)
+    except ValueError as exc:
+        print(exc)
+        sys.exit(1)
+
+    icon = {"simple": "🟢", "medium": "🟡", "complex": "🔴"}.get(stats.complexity_level, "⬜")
+    print(f"  Detected complexity: {icon} {stats.complexity_level} (score {stats.complexity_score:.0f}/100 — "
+          f"layers={stats.layer_count or '?'}, color changes={stats.color_changes}, "
+          f"supports={'yes' if stats.has_supports else 'no'})\n")
+
+    # Manual overrides if data not found
+    if stats.print_time_seconds is None:
+        print("  WARNING: Print time not found in file.")
+        t = ask("  Enter print time manually (minutes)", 0.0)
+        stats.print_time_seconds = t * 60
+
     # Printer profile
     printer_name    = ask_str("Printer name/model", "My Printer")
     printer_price   = ask("Printer purchase price (€/$)", 300.0)
@@ -410,14 +586,20 @@ def interactive_mode(file_path: str) -> None:
     filament_diam   = ask("Filament diameter (mm)", 1.75)
     filament_dens   = ask("Filament density (g/cm³, PLA=1.24, PETG=1.27, ABS=1.05)", 1.24)
 
+    if filament_weight_grams(stats, CostInputs(filament_diameter_mm=filament_diam,
+                                                filament_density_g_cm3=filament_dens)) == 0.0:
+        print("  WARNING: Filament usage not found in file.")
+        g = ask("  Enter filament used manually (grams)", 0.0)
+        stats.filament_used_g = g
+
     # Electricity
     elec_price      = ask("Electricity price per kWh (€/$)", 0.30)
 
-    # Markup
-    markup          = ask("Overhead / profit markup (%)", 0.0)
-
-    # Currency symbol
-    currency        = ask_str("Currency symbol", "€")
+    # Design / conception time, defaulted from the detected complexity level
+    design_rate     = ask("Design/conception hourly rate (€/$/h)", 15.0)
+    suggested_minutes = DesignPricing(hourly_rate=design_rate).minutes_for(stats.complexity_level)
+    design_minutes  = ask("Design time for this print, minutes (suggested from complexity)",
+                          suggested_minutes)
 
     printer = PrinterProfile(
         name=printer_name,
@@ -431,32 +613,19 @@ def interactive_mode(file_path: str) -> None:
         filament_diameter_mm=filament_diam,
         filament_density_g_cm3=filament_dens,
         electricity_price_per_kwh=elec_price,
-        markup_percent=markup,
         printer=printer,
+        design=DesignPricing(hourly_rate=design_rate),
+        design_minutes_override=design_minutes,
     )
 
-    # Parse file
-    ext = Path(file_path).suffix.lower()
-    if ext in (".gcode", ".gco", ".bgcode"):
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        stats = parse_gcode(text, source=file_path)
-    elif ext == ".3mf":
-        stats = parse_3mf(file_path)
-    else:
-        print(f"Unsupported file extension '{ext}'. Supported: .gcode, .gco, .bgcode, .3mf")
-        sys.exit(1)
+    # Intelligent margin suggestion, based on the cost computed so far (markup still at 0%)
+    base_cost = calculate_cost(stats, inputs).total_cost
+    suggested_margin = suggest_margin_percent(base_cost, stats.complexity_level)
+    markup = ask("Overhead / profit markup (%) (suggested from cost & complexity)", suggested_margin)
+    inputs.markup_percent = markup
 
-    # Manual overrides if data not found
-    if stats.print_time_seconds is None:
-        print("\n  WARNING: Print time not found in file.")
-        t = ask("  Enter print time manually (minutes)", 0.0)
-        stats.print_time_seconds = t * 60
-
-    if filament_weight_grams(stats, inputs) == 0.0:
-        print("  WARNING: Filament usage not found in file.")
-        g = ask("  Enter filament used manually (grams)", 0.0)
-        stats.filament_used_g = g
+    # Currency symbol
+    currency = ask_str("Currency symbol", "€")
 
     result = calculate_cost(stats, inputs)
     print_report(stats, inputs, result, currency=currency)
@@ -489,8 +658,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Electricity
     p.add_argument("--electricity-price", type=float, default=0.30,  help="Electricity price per kWh (€/$)")
 
+    # Design / conception
+    dg = p.add_argument_group("Design / conception")
+    dg.add_argument("--design-rate", type=float, default=15.0,
+                     help="Design/conception hourly rate (€/$/h)")
+    dg.add_argument("--design-minutes-simple",  type=float, default=10.0,
+                     help="Design minutes allocated to a 'simple' print")
+    dg.add_argument("--design-minutes-medium",  type=float, default=30.0,
+                     help="Design minutes allocated to a 'medium' print")
+    dg.add_argument("--design-minutes-complex", type=float, default=75.0,
+                     help="Design minutes allocated to a 'complex' print")
+    dg.add_argument("--design-minutes", type=float, default=None,
+                     help="Force the design time (minutes), bypassing complexity detection")
+
     # Misc
-    p.add_argument("--markup",     type=float, default=0.0,  help="Overhead / profit markup (%%)")
+    p.add_argument("--markup", type=float, default=None,
+                    help="Overhead / profit markup (%%). If omitted, a margin is suggested "
+                         "automatically from cost & detected complexity")
     p.add_argument("--currency",   default="€",              help="Currency symbol for display")
     p.add_argument("--interactive", action="store_true",
                    help="Prompt for all values interactively (ignores other flags)")
@@ -540,20 +724,30 @@ def main():
         filament_diameter_mm=args.filament_diam,
         filament_density_g_cm3=args.filament_density,
         electricity_price_per_kwh=args.electricity_price,
-        markup_percent=args.markup,
         printer=printer,
+        design=DesignPricing(
+            hourly_rate=args.design_rate,
+            minutes_simple=args.design_minutes_simple,
+            minutes_medium=args.design_minutes_medium,
+            minutes_complex=args.design_minutes_complex,
+        ),
+        design_minutes_override=args.design_minutes,
     )
 
-    ext = Path(args.file).suffix.lower()
-    if ext in (".gcode", ".gco", ".bgcode"):
-        with open(args.file, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        stats = parse_gcode(text, source=args.file)
-    elif ext == ".3mf":
-        stats = parse_3mf(args.file)
-    else:
-        print(f"Unsupported file extension '{ext}'. Supported: .gcode, .gco, .bgcode, .3mf")
+    try:
+        stats = load_stats(args.file)
+    except ValueError as exc:
+        print(exc)
         sys.exit(1)
+
+    # Margin: explicit value wins, otherwise suggest one from cost & complexity
+    base_cost = calculate_cost(stats, inputs).total_cost  # markup_percent still at its 0.0 default
+    if args.markup is not None:
+        inputs.markup_percent = args.markup
+    else:
+        inputs.markup_percent = suggest_margin_percent(base_cost, stats.complexity_level)
+        print(f"  ℹ Auto-suggested markup: {inputs.markup_percent:.0f}% "
+              f"(base cost {args.currency}{base_cost:.2f}, complexity {stats.complexity_level})")
 
     result = calculate_cost(stats, inputs)
     print_report(stats, inputs, result, currency=args.currency)
